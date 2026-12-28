@@ -53,6 +53,11 @@ function clock(ms: number): string {
   return `${minutes}:${secText}`;
 }
 
+class AudioCacheSlot {
+  generation: number = 0;
+  pending: Promise<fileIo.File | number> = Promise.resolve(0);
+}
+
 class LoginBridge {
   onSignedIn: (cookie: string) => void = (_cookie: string): void => {
   };
@@ -193,6 +198,8 @@ struct Index {
   private audioSourceIndex: number = 0;
   private wantSound: boolean = true;
   private audioFd: number = -1;
+  private audioCache: AudioCacheSlot = new AudioCacheSlot();
+  private nextCache: AudioCacheSlot = new AudioCacheSlot();
   private lastFault: string = '';
   private surfaceCtl: XComponentController = new XComponentController();
   private surfaceId: string = '';
@@ -4295,10 +4302,28 @@ window.bcPlay=function(urls){
       this.closeAudioFile();
     }
     const path = side ? `${dir}/bitchord-next.mp4` : `${dir}/bitchord-now.mp4`;
-    const session = rcp.createSession();
+    const slot = side ? this.nextCache : this.audioCache;
+    const generation = slot.generation;
+    const token = this.playToken;
+    const current = (): boolean => generation === slot.generation && token === this.playToken;
+    // A replacement must wait for any open or write on the same path before truncating it.
     try {
-      const opened = fileIo.openSync(path, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
-      this.audioFd = opened.fd;
+      await slot.pending;
+    } catch (_e) {
+      // The previous request handles its own error.
+    }
+    if (!current()) {
+      return null;
+    }
+    const session = rcp.createSession();
+    let fd: number = -1;
+    try {
+      const opening: Promise<fileIo.File> = fileIo.open(path, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+      slot.pending = opening;
+      fd = (await opening).fd;
+      if (!current()) {
+        return null;
+      }
       let start = 0;
       let total = -1;
       const chunk = 1024 * 1024;
@@ -4308,6 +4333,9 @@ window.bcPlay=function(urls){
         const request = new rcp.Request(url, 'GET', headers);
         request.transferRange = range;
         const response = await session.fetch(request);
+        if (!current()) {
+          return null;
+        }
         if (response.statusCode === 416 && start > 0) {
           break;
         }
@@ -4319,7 +4347,15 @@ window.bcPlay=function(urls){
         if (bytes.byteLength < 1) {
           break;
         }
-        fileIo.writeSync(opened.fd, bytes);
+        const writing: Promise<number> = fileIo.write(fd, bytes);
+        slot.pending = writing;
+        const written = await writing;
+        if (!current()) {
+          return null;
+        }
+        if (written !== bytes.byteLength) {
+          throw new Error('Incomplete audio cache write');
+        }
         const span = this.rangeTotal(response.headers);
         if (span > 0) {
           total = span;
@@ -4336,26 +4372,39 @@ window.bcPlay=function(urls){
         this.lastFault = `tệp ${start} byte`;
         return null;
       }
-      const stat = fileIo.statSync(path);
+      const stat = await fileIo.stat(path);
+      if (!current()) {
+        return null;
+      }
       if (side) {
-        this.nextFd = opened.fd;
+        this.nextFd = fd;
         this.nextPath = path;
       } else {
         this.keepDownload(path);
-        this.audioFd = opened.fd;
+        this.audioFd = fd;
         this.playingPath = path;
       }
       const desc: media.AVFileDescriptor = {
-        fd: opened.fd,
+        fd: fd,
         offset: 0,
         length: stat.size
       };
+      fd = -1;
       return desc;
     } catch (e) {
+      if (!current()) {
+        return null;
+      }
       this.lastFault = `${e}`;
       hilog.error(0x0000, 'BitChord', 'cache %{public}s', this.lastFault);
       return null;
     } finally {
+      if (fd >= 0) {
+        try {
+          await fileIo.close(fd);
+        } catch (_e) {
+        }
+      }
       session.close();
     }
   }
@@ -4409,6 +4458,7 @@ window.bcPlay=function(urls){
   }
 
   private async releasePlayer(): Promise<void> {
+    this.audioCache.generation += 1;
     this.failNext();
     const current = this.player;
     this.player = null;
@@ -5417,6 +5467,7 @@ window.bcPlay=function(urls){
   }
 
   private failNext(): void {
+    this.nextCache.generation += 1;
     const av = this.nextPlayer;
     this.nextPlayer = null;
     this.nextReady = false;
@@ -5444,7 +5495,11 @@ window.bcPlay=function(urls){
       this.nextFd = saved;
       this.nextPath = this.downloadFile(song.videoId);
     } else {
+      const generation = this.nextCache.generation;
       const muxed = await Innertube.resolveMuxedUrl(song.videoId, this.playbackCap());
+      if (generation !== this.nextCache.generation) {
+        return;
+      }
       if (token !== this.playToken) {
         this.nextLoading = false;
         return;
@@ -5455,6 +5510,9 @@ window.bcPlay=function(urls){
       }
       const first = muxed.sources[0];
       const desc = await this.cacheAudio(first.url, first.userAgent, true);
+      if (generation !== this.nextCache.generation) {
+        return;
+      }
       if (token !== this.playToken || desc === null) {
         this.failNext();
         return;
